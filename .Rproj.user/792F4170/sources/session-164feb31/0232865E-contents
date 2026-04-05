@@ -12,7 +12,7 @@ output:
 ```{r load_library, include = TRUE, warning = FALSE, message = FALSE}
 
 # LoadING libraries
-
+library(caret)
 library(tidyverse)
 library(ggplot2)
 library(lubridate)
@@ -118,7 +118,7 @@ backwards_mse <-  mean((test_res$V104 - backward_predictions)^2)
 backwards_r_adj <- backwards_summary$adj.r.squared
 
 #Count of variables kept in model
-backwards_kept_vars <- nrow(backwards_summary$coefficients)
+backwards_kept_vars <- nrow(backwards_summary$coefficients) - 1
 # ============================================================================
 #   Training stepwise model
 # ============================================================================
@@ -150,7 +150,7 @@ stepwise_r_adj <- stepwise_summary$adj.r.squared
                       
 
 #Count of variables kept in model
-stepwise_kept_vars <- nrow(stepwise_summary$coefficients)
+stepwise_kept_vars <- nrow(stepwise_summary$coefficients) - 1
                             
 
 # ============================================================================
@@ -174,7 +174,7 @@ summary_table <- data.frame(
 #Nice little gt table summary to view metrics
 summary_table %>% 
   gt(rowname_col = " ") %>% 
-  tab_header(title = "Model Performance",
+  tab_header(title = "Model Performance - Residential Data",
              subtitle = "Backwards vs Stepwise Selection ") %>% 
   fmt_number(
     rows = c("Runtime", "Test MSE"),
@@ -193,13 +193,19 @@ summary_table %>%
 
 
 ## d - Ridge vs Lasso Regression
-```{r q1A backwards/stewpise selection, include = TRUE, warning = FALSE, message = FALSE, fig.height = 10}
+```{r q1A ridge/lasso regression, include = TRUE, warning = FALSE, message = FALSE, fig.height = 10}
 #Setting random seed 
 set.seed(123)
 
 #x/y matrix for glmnet() function
 y <- train_res$V104
 x <- train_res %>% dplyr::select(-c(V105, V104)) %>% data.matrix()
+x_test <- test_res %>% dplyr::select(-c(V105, V104)) %>% data.matrix()
+
+x <- scale(x)
+x_test <- scale(x_test,
+                center = attr(x, "scaled:center"),
+                scale  = attr(x, "scaled:scale"))
 
 # ============================================================================
 #   Training ridge regresison model
@@ -240,19 +246,20 @@ lasso_end <- Sys.time()
 # ============================================================================
 #   Plotting CV for Both Models
 # ============================================================================
-par(mfrow = c(1, 2))
+par(mfrow = c(2, 2))
+plot(ridge_lm)
+title("Ridge Coefficient Path", line = 3)
+plot(lasso_lm)
+title("Lasso Coefficient Path", line = 3)
 plot(ridge_lm_cv)
-title("Ridge Regression CV Error Curve", line = 3)
+title("Ridge CV Error Curve", line = 3)
 plot(lasso_lm_cv)
-title("Lasso Regression CV Error Curve", line = 3)
+title("Lasso CV Error Curve", line = 3)
 
 
 ```
 
 ```{r q1b ridge v lasso table}
-#Test matrix
-x_test <- test_res %>% dplyr::select(-c(V105, V104)) %>% data.matrix()
-
 # ============================================================================
 #   Ridge Summary Metrics
 # ============================================================================
@@ -295,25 +302,27 @@ lasso_kept_vars <-  sum(coef(lasso_lm) != 0) - 1
 
 #Summary table to view model performance
 summary_table <- data.frame(
-  " " = c("Runtime", "Number of Variables", "Test MSE", "R-Squared %"),
+  " " = c("Runtime", "Number of Variables", "Test MSE", "R-Squared %", "Lambda"),
   Ridge = c(as.numeric(ridge_runtime, units = "secs"), 
                 ridge_kept_vars, 
                 ridge_mse,
-                ridge_r_adj),
+                ridge_r_adj,
+            ridge_lambda),
   Lasso = c(as.numeric(lasso_runtime, units = "secs"), 
                lasso_kept_vars, 
                lasso_mse,
-               lasso_r_adj),
+               lasso_r_adj,
+            lasso_lambda),
   check.names = FALSE
 )
 
 #Nice little gt table summary to view metrics
 summary_table %>% 
   gt(rowname_col = " ") %>% 
-  tab_header(title = "Model Performance",
+  tab_header(title = "Model Performance - Residential Data",
              subtitle = "Ridge vs Lasso Regression ") %>% 
   fmt_number(
-    rows = c("Runtime", "Test MSE"),
+    rows = c("Runtime", "Test MSE", "Lambda"),
     decimals = 2
   ) %>%
   fmt_percent(
@@ -350,7 +359,10 @@ park_X_test <- test_park %>%  dplyr::select(-UPDRS) %>% data.matrix()
 
 #Scaling X matrices
 park_X_train <- scale(park_X_train)
-park_X_test <- scale(park_X_test)
+#Scaling X test data using train data information
+park_X_test <- scale(park_X_test,
+                     center = attr(park_X_train, "scaled:center"),
+                     scale = attr(park_X_train, "scaled:scale"))
 
 #Setting up y matrices
 park_Y_train <- train_park$UPDRS
@@ -359,24 +371,379 @@ park_Y_test <-  test_park$UPDRS
 
 ## a - Linear Model
 ```{r q2a parkinsons linear model,include = TRUE, warning = FALSE, message = FALSE}
+#Start of runtime
+park_lm_start <- Sys.time()
 
+#Training baseline model
 park_lm <- lm(UPDRS ~ ., data = train_park)
 
-park_lm
+#End of runtime
+park_lm_end <- Sys.time()
+
+#Summary statistics for lm baseline
+park_lm_runtime <- park_lm_end - park_lm_start
+
+#Predictions
+park_lm_predictions <- predict(park_lm, newdata = test_park)
+#MSE
+park_lm_MSE <- mean((test_park$UPDRS - park_lm_predictions)^2)
+
+park_lm_summary <- summary(park_lm)
+
+park_lm_r_square <- park_lm_summary$r.squared
+
+park_lm_vars_count <- nrow(park_lm_summary$coefficients)
+```
+There are no degrees of freedom in this? *More variables than there are observations*. Look more into why this is bad
+
+## b - Lasso Regression
+```{r q2b parkinsons lasso model,include = TRUE, warning = FALSE, message = FALSE}
+
+#Cross validation grid
+grid <- 10^seq(3, -1, length = 100)
+
+#Start of runtime
+park_lasso_start <- Sys.time()
+
+#LOO CV to find best lambda (nfolds = n = 30)
+park_lasso_cv <- cv.glmnet(park_X_train,
+                           park_Y_train,
+                           alpha = 1,
+                           lambda = grid,
+                           nfolds = 30,
+                           thresh = 1e-10)
+
+#Min lambda
+park_lambda <- park_lasso_cv$lambda.min
+
+#Training final lasso model with min lambda
+park_lasso_glm <- glmnet(park_X_train,
+                        park_Y_train,
+                        alpha = 1,
+                        lambda = park_lambda,
+                        thresh = 1e-10)
+
+#End of runtime
+park_lasso_end <- Sys.time()
+
+park_lasso_runtime <- park_lasso_end - park_lasso_start
+
+#Computing test MSE
+park_lasso_predictions <- predict(park_lasso_glm, park_X_test)
+#MSE
+park_lasso_MSE <- mean((park_Y_test - park_lasso_predictions)^2)
+
+lasso_kept_vars <- sum(coef(park_lasso_glm) != 0) - 1
+
+#Summary table to view model performance
+park_summary_table <- data.frame(
+  " " = c("Runtime", "Number of Variables", "Test MSE"),
+  "Baseline LM" = c(as.numeric(park_lm_runtime, units = "secs"), 
+                park_lm_vars_count, 
+                park_lm_MSE
+                ),
+  Lasso = c(as.numeric(park_lasso_runtime, units = "secs"), 
+               lasso_kept_vars, 
+               park_lasso_MSE
+               ),
+  check.names = FALSE
+)
+
+#Nice little gt table summary to view metrics
+park_summary_table %>% 
+  gt(rowname_col = " ") %>% 
+  tab_header(title = "Model Performance - Parkinsons Data",
+             subtitle = "Baseline LM vs Lasso Regression ") %>% 
+  fmt_number(
+    rows = c("Runtime", "Test MSE"),
+    decimals = 2
+  ) %>%
+  fmt_number(
+    rows = "Number of Variables",
+    decimals = 0
+  )
 
 ```
-Not useful because lots of NA values?
-
-
-## b)
 
 ## c)
+```{r q2c final lasso model, ,include = TRUE, warning = FALSE, message = FALSE, results = 'asis'}
+# Getting non-zero coefficients as dataframe
+lasso_coefs <- as.matrix(coef(park_lasso_glm))
+lasso_coefs_df <- as.data.frame(lasso_coefs)
+lasso_coefs_df <- lasso_coefs_df[lasso_coefs_df$s0 != 0, , drop = FALSE]
+
+# Extracting intercept for equation string
+park_lasso_intercept <- round(lasso_coefs_df["(Intercept)", "s0"], 4)
+
+# Extracting all remaining predictor variables
+predictors <- lasso_coefs_df[rownames(lasso_coefs_df) != "(Intercept)", , drop = FALSE]
+
+#Putting predictor variables in string
+terms <- paste(
+  round(predictors$s0, 4),
+  rownames(predictors),
+  sep = " \\cdot "
+)
+
+#Adding + for final predictor equation
+park_lm_predictors <- paste(terms, collapse = " + ")
+```
+$$\hat{UPDRS} = `r park_lasso_intercept` + `r park_lm_predictors`$$
+
+
 
 #Question Three
+```{r loading weather data,include = TRUE, warning = FALSE, message = FALSE}
+# Reading in dataset
+weather_data <-  read.csv("Weather_Station_data_v1.csv")
+
+```
 
 ##Random Split Training Data
+```{r splitting weather data,include = TRUE, warning = FALSE, message = FALSE}
+#Setting seed
+set.seed(123)
+
+#Random 80/20 split of data
+weather_n <- nrow(weather_data)
+weather_train_index <- sample(1:weather_n, size = round(0.8 * weather_n))
+
+# Split the data
+train_weather <- weather_data[weather_train_index, ]
+test_weather  <- weather_data[-weather_train_index, ]
+
+#Creating X matrices for model
+weather_X_train <- train_weather %>% dplyr::select(-MEAN_ANNUAL_RAINFALL) %>% data.matrix()
+weather_X_test <- test_weather %>% dplyr::select(-MEAN_ANNUAL_RAINFALL) %>% data.matrix()
+
+# Scale using training parameters
+weather_X_train <- scale(weather_X_train)
+weather_X_test <- scale(weather_X_test,
+                        center = attr(weather_X_train, "scaled:center"),
+                        scale  = attr(weather_X_train, "scaled:scale"))
+
+```
 
 ## Elastic Net Model
+```{r training elastic net model,include = TRUE, warning = FALSE, message = FALSE}
+set.seed(123)
+#Defining grid for alpha/lambda values
+elastic_grid <- expand.grid(.alpha  = seq(0, 1, by = 0.1),
+                            .lambda = 10^seq(5, -2, length = 100))
 
-## Cross-Validation
+elastic_control <- caret::trainControl(method = "cv", number = 10)
 
+#Training elastic net model
+elastic_net_start <- Sys.time()
+elastic_train <- caret::train(x = weather_X_train, 
+                             y  = train_weather$MEAN_ANNUAL_RAINFALL, 
+                           method    = "glmnet",
+                           trControl = elastic_control,
+                           tuneGrid  = elastic_grid)
+elastic_net_end <- Sys.time()
+
+elastic_net_runtime <- elastic_net_end - elastic_net_start
+
+
+# best alpha
+elastic_alpha <-  elastic_train$bestTune$alpha
+elastic_lambda <-  elastic_train$bestTune$lambda
+
+
+plot(elastic_train)
+
+```
+
+```{r q3 glm cross validation lambda, include = TRUE, warning = FALSE, message = FALSE}
+set.seed(123)
+weather_glm_cv <- cv.glmnet(weather_X_train,
+                        train_weather$MEAN_ANNUAL_RAINFALL,
+                        alpha = elastic_alpha,
+                        lambda = 10^seq(5, -2, length = 100),
+                        thresh = 1e-10,
+                        nfolds = 10)
+
+#Lambda values for comparison
+weather_lambda_min <- weather_glm_cv$lambda.min #lambda.min matches elastic_train best lambda value
+weather_lambda_1se <- weather_glm_cv$lambda.1se
+
+plot(weather_glm_cv)
+```
+
+## Lambda Min vs 1SE
+```{r q3 min vs 1se lambda, include = TRUE, warning = FALSE, message = FALSE}
+set.seed(123)
+# =============================================================================
+# Making model predictions with lambda.min 
+  # =============================================================================
+lambda_min_start <- Sys.time()
+
+weather_glm_lambda.min <- glmnet(weather_X_train,
+                        train_weather$MEAN_ANNUAL_RAINFALL,
+                        alpha = elastic_alpha,
+                        lambda = weather_lambda_min)
+
+lambda_min_end <- Sys.time()
+
+weather_lambda.min_predictions <- predict(weather_glm_lambda.min,
+                                          newx = weather_X_test)
+
+#lambda.min summary statistics
+
+#Runtime
+lambda.min_runtime <- lambda_min_end - lambda_min_start
+
+#MSE/RMSE
+lambda_min_MSE <- mean((test_weather$MEAN_ANNUAL_RAINFALL - weather_lambda.min_predictions)^2)
+lambda_min_RMSE <- sqrt(lambda_min_MSE)
+
+# Coefficients fpr lambda.min
+lambda_min_coef <- coef(weather_glm_cv, s = "lambda.min")
+lambda_min_coef_count <- sum(lambda_min_coef != 0) -1
+
+# =============================================================================
+# Making model predictions with lambda.1se
+# =============================================================================
+lambda_1se_start <- Sys.time()
+
+weather_glm_lambda.1se <- glmnet(weather_X_train,
+                        train_weather$MEAN_ANNUAL_RAINFALL,
+                        alpha = elastic_alpha,
+                        lambda = weather_lambda_1se)
+
+lambda_1se_end <- Sys.time()
+
+
+weather_lambda.1se_predictions <- predict(weather_glm_lambda.1se,
+                                          newx = weather_X_test)
+
+#lambda.1se summary statistics
+
+#Runtime
+lambda.1se_runtime <- lambda_1se_end - lambda_1se_start
+
+#MSE/RMSE
+lambda_1se_MSE <- mean((test_weather$MEAN_ANNUAL_RAINFALL - weather_lambda.1se_predictions)^2)
+lambda_1se_RMSE <- sqrt(lambda_1se_MSE)
+
+# Coefficients for lambda.1se
+lambda_1se_coef <- coef(weather_glm_cv, s = "lambda.1se")
+lambda_1se_coef_count <- sum(lambda_1se_coef != 0) - 1
+
+# =============================================================================
+# Baseline lm() model for comparison
+# =============================================================================
+weather_lm_start <- Sys.time()
+
+weather_lm <- lm(MEAN_ANNUAL_RAINFALL ~ ., data=train_weather)
+
+weather_lm_end <- Sys.time()
+
+#Summary statistics
+#RUntime
+weather_lm_runtime <-  weather_lm_end - weather_lm_start
+
+#Model summary
+weather_lm_summary <- summary(weather_lm)
+
+#Coefficeint counts
+weather_lm_coef <- weather_lm_summary$coefficients
+weather_lm_coef_count <-nrow(weather_lm_coef) - 1
+
+#Model predictions
+weather_lm_predictions <- predict(weather_lm,
+                                  newdata = test_weather)
+#MSE/RMSE
+weather_lm_MSE <- mean((test_weather$MEAN_ANNUAL_RAINFALL - weather_lm_predictions)^2)
+weather_lm_RMSE <- sqrt(weather_lm_MSE)
+
+```
+
+```{r q3 model comparison table, include = TRUE, warning = FALSE, message = FALSE}
+#Model comparison table for three models
+
+#Summary table to view model performance
+weather_summary_table <- data.frame(
+  " " = c("Runtime", "Number of Coefficients", "Test MSE", "Test RMSE", "Lambda", "Alpha"),
+  "Baseline LM" = c(as.numeric(weather_lm_runtime, units = "secs"), 
+                weather_lm_coef_count, 
+                weather_lm_MSE,
+                weather_lm_RMSE,
+                NA,
+                NA
+                ),
+"Lambda.min" = c(as.numeric(lambda.min_runtime, units = "secs"), 
+               lambda_min_coef_count, 
+               lambda_min_MSE,
+               lambda_min_RMSE,
+               weather_lambda_min,
+               elastic_alpha
+               ),
+"Lambda.1se" = c(as.numeric(lambda.1se_runtime, units = "secs"), 
+               lambda_1se_coef_count, 
+               lambda_1se_MSE,
+               lambda_1se_RMSE,
+               weather_lambda_1se,
+               elastic_alpha
+               ),
+  check.names = FALSE
+)
+
+#Nice little gt table summary to view metrics
+weather_summary_table %>% 
+  gt(rowname_col = " ") %>% 
+  tab_header(title = "Model Performance - Weather Data",
+             subtitle = "Baseline vs Lambda.min vs Lambda.1se ") %>% 
+  fmt_number(
+    rows = c("Runtime", "Test MSE","Test RMSE", "Lambda", "Alpha"),
+    decimals = 2
+  ) %>%
+  fmt_number(
+    rows = "Number of Coefficients",
+    decimals = 0
+  )
+```
+
+```{r q3 model coefficient comparison table, include = TRUE, warning = FALSE, message = FALSE}
+# Extract non-zero coefficients for both models
+lambda_min_coef_df <- as.data.frame(as.matrix(lambda_min_coef))
+lambda_1se_coef_df <- as.data.frame(as.matrix(lambda_1se_coef))
+lm_baseline_coef <- as.data.frame(weather_lm_summary$coefficients[, "Estimate", drop = FALSE])
+
+#P values from lm summary for later
+lm_pvalues <- weather_lm_summary$coefficients[, "Pr(>|t|)"]
+#Significance stars for lm coefficients
+lm_baseline_coef$Baseline_label <- paste0(
+  round(weather_lm_summary$coefficients[, "Estimate"], 2),
+      ifelse(lm_pvalues < 0.05, "*", "")
+)
+#Removing estimate col
+lm_baseline_coef$Estimate <- NULL
+
+coef_table <- merge(lm_baseline_coef,
+                    lambda_min_coef_df,
+                    by = "row.names",
+                    all = TRUE)
+
+# Rename Row.names before second merge
+colnames(coef_table)[1] <- "Coefficient"
+
+coef_table <- merge(coef_table,
+                    lambda_1se_coef_df,
+                    by.x = "Coefficient",
+                    by.y = "row.names",
+                    all = TRUE)
+
+colnames(coef_table) <- c("Coefficient", "Baseline", "Lambda.min", "Lambda.1se")
+
+# Filter to non-zero in either model and exclude intercept
+coef_table <- coef_table[coef_table$Coefficient != "(Intercept)" & 
+                         (coef_table$Lambda.min != 0 | coef_table$Lambda.1se != 0), ]
+
+coef_table %>%
+  gt() %>%
+  tab_header(title = "Model Coefficients",
+             subtitle = "Lambda.min vs Lambda.1se") %>%
+  fmt_number(columns = c(Baseline,  Lambda.min, Lambda.1se),
+             decimals = 2)
+```
